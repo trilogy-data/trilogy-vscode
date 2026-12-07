@@ -1,40 +1,50 @@
-name: Build and Publish VCode Extension
+name: Build and Publish VS Code Extension
 on:
   push:
-    branches:
-      - "main"
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/ci.yml"
+      - "scripts/verify_vsix.py"
+      - "scripts/smoke_duckdb.cjs"
+      - "editors/vscode/package.json"
+      - "editors/vscode/pnpm-lock.yaml"
+      - "editors/vscode/.vscodeignore"
+      - "editors/vscode/*.js"
+      - "editors/vscode/*.mjs"
+      - "trilogy_language_server/*.spec"
+      - "trilogy_language_server/build_language_server.py"
+      - "trilogy_language_server/requirements*.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    environment:
-      name: release
-      url: https://pypi.org/p/pytrilogy-vscode
     defaults:
       run:
         working-directory: ./editors/vscode
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            platform: win32
-            arch: x64
+            target: win32-x64
           - os: ubuntu-latest
-            platform: linux
-            arch: x64
-          - os: ubuntu-latest
-            platform: linux
-            arch: arm64
+            target: linux-x64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-15-intel
+            target: darwin-x64
           - os: macos-latest
-            platform: darwin
-            arch: x64
-          - os: macos-latest
-            platform: darwin
-            arch: arm64
+            target: darwin-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v4
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - uses: pnpm/action-setup@v4
@@ -45,16 +55,18 @@ jobs:
           node-version: 22.x
           cache: 'pnpm'
           cache-dependency-path: editors/vscode/pnpm-lock.yaml
+      # vsce --target labels the VSIX. PyInstaller and pnpm build for the host.
+      - name: Check native build host
+        run: node -e "require('node:assert/strict').equal(process.platform + '-' + process.arch, '${{ matrix.target }}')"
       - run: pnpm install --shamefully-hoist --frozen-lockfile
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - shell: pwsh
-        run: echo "target=${{ matrix.platform }}-${{matrix.arch}}" >> $env:GITHUB_ENV
-      - run: pnpm exec vsce package --no-dependencies --target ${{ env.target }}
+      - run: pnpm exec vsce package --no-dependencies --target ${{ matrix.target }} --out ${{ matrix.target }}.vsix
+      - name: Verify packaged binaries and run native smoke tests
+        run: python ../../scripts/verify_vsix.py ${{ matrix.target }} ${{ matrix.target }}.vsix
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.target }}
-          path: "./editors/vscode/*.vsix"
+          name: ${{ matrix.target }}
+          path: ./editors/vscode/${{ matrix.target }}.vsix
+          if-no-files-found: error
 
   publish:
     environment:
@@ -62,12 +74,12 @@ jobs:
       url: https://pypi.org/p/pytrilogy-vscode
     runs-on: ubuntu-latest
     needs: build
-    if: success()
+    if: success() && github.event_name == 'push'
     steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
       - uses: actions/download-artifact@v4
-      - run: npx @vscode/vsce publish --packagePath $(find . -iname *.vsix)
+      - run: npx @vscode/vsce publish --packagePath */*.vsix
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
